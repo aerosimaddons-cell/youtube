@@ -1,6 +1,6 @@
 const express = require('express');
 const cors = require('cors');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -33,6 +33,24 @@ if (COOKIE_PATH) {
 function cookieArgs() {
   return COOKIE_PATH ? ['--cookies', COOKIE_PATH] : [];
 }
+
+// ---- yt-dlp capability detection -------------------------------------------
+// Current yt-dlp needs an external JavaScript runtime to work with YouTube.
+// This server already runs on Node, so we point yt-dlp at it. Flags are only
+// added if the installed yt-dlp knows them, so an old version won't break.
+let YTDLP_VERSION = 'unknown';
+const JS_ARGS = [];
+try {
+  const v = spawnSync('yt-dlp', ['--version'], { encoding: 'utf8', timeout: 15_000 });
+  if (v.stdout) YTDLP_VERSION = v.stdout.trim();
+  const h = spawnSync('yt-dlp', ['--help'], { encoding: 'utf8', timeout: 15_000, maxBuffer: 10 * 1024 * 1024 });
+  const help = h.stdout || '';
+  if (help.includes('--js-runtimes')) JS_ARGS.push('--js-runtimes', 'node');
+  if (help.includes('--remote-components')) JS_ARGS.push('--remote-components', 'ejs:github');
+} catch (e) {
+  console.error('[startup] yt-dlp detection failed:', e && e.message);
+}
+console.log(`[startup] yt-dlp=${YTDLP_VERSION} cookies=${COOKIE_PATH ? 'loaded' : 'none'} jsRuntimeFlags=${JS_ARGS.length ? 'yes' : 'NO (yt-dlp too old?)'}`);
 
 app.use(cors({
   origin(origin, cb) {
@@ -93,31 +111,58 @@ function runYtDlp(args, timeoutMs = 60_000, maxOutput = 2_000_000) {
   });
 }
 
+// Remove any existing --extractor-args pair so the retry doesn't stack two of them.
+function withoutExtractorArgs(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--extractor-args') { i++; continue; }
+    out.push(args[i]);
+  }
+  return out;
+}
+
 async function runYouTubeWithFallback(args, timeoutMs, maxOutput) {
   try {
-    return await runYtDlp(cookieArgs().concat(args), timeoutMs, maxOutput);
+    return await runYtDlp(cookieArgs().concat(JS_ARGS, args), timeoutMs, maxOutput);
   } catch (err) {
     const message = String(err && err.message || '');
     // Retry public videos when YouTube's default player client triggers an anti-bot check.
     if (!/confirm you're not a bot|sign in to confirm|HTTP Error 403|403 Forbidden/i.test(message)) throw err;
     const url = args[args.length - 1];
-    const retryArgs = args.slice(0, -1).concat([
+    const retryArgs = withoutExtractorArgs(args.slice(0, -1)).concat([
       '--extractor-args', 'youtube:player_client=web_safari',
       url
     ]);
-    return runYtDlp(cookieArgs().concat(retryArgs), timeoutMs, maxOutput);
+    return runYtDlp(cookieArgs().concat(JS_ARGS, retryArgs), timeoutMs, maxOutput);
   }
+}
+
+// Log the real yt-dlp error to Render's logs (the user only sees the friendly message).
+function logFailure(where, err) {
+  const raw = String(err && err.message || err || '');
+  const safe = raw.split(COOKIE_PATH || '\u0000').join('<cookies>').slice(-700);
+  console.error(`[${where}] yt-dlp ${YTDLP_VERSION} failed: ${safe}`);
 }
 
 function safeError(err) {
   const message = String(err && err.message || '');
   if (/private video|video is private/i.test(message)) return 'This video is private. The converter can only process videos that are publicly accessible or unlisted.';
-  if (/sign in to confirm|confirm you're not a bot|login required/i.test(message)) return 'YouTube is asking the converter to sign in or verify it is not a bot. This video may be public, but YouTube is temporarily restricting server access. Try again later or use a publicly accessible video.';
+  if (/sign in to confirm|confirm you're not a bot|login required/i.test(message)) {
+    return COOKIE_PATH
+      ? 'YouTube rejected the converter\'s saved login cookies (they have probably expired). The server owner needs to export fresh cookies, or try again later.'
+      : 'YouTube is asking the converter to sign in or verify it is not a bot. This video may be public, but YouTube is restricting this server. No login cookies are configured on the server.';
+  }
   if (/timed out|SIGKILL/i.test(message)) return 'The request timed out. Try a shorter video or a lower quality.';
   return 'Could not process this video. It may be unavailable or restricted.';
 }
 
-app.get('/health', (_req, res) => res.json({ ok: true, service: 'reelvault-converter' }));
+app.get('/health', (_req, res) => res.json({
+  ok: true,
+  service: 'reelvault-converter',
+  ytdlp: YTDLP_VERSION,
+  cookies: Boolean(COOKIE_PATH),
+  jsRuntimeFlags: JS_ARGS.length > 0
+}));
 
 app.get('/api/info', async (req, res) => {
   const url = parseYouTubeUrl(String(req.query.url || ''));
@@ -136,6 +181,7 @@ app.get('/api/info', async (req, res) => {
       qualities: heights.length ? heights : [360,480,720]
     });
   } catch (err) {
+    logFailure('info', err);
     return res.status(502).json({ error: safeError(err) });
   }
 });
@@ -169,6 +215,7 @@ async function downloadVideo(url, quality, res) {
       if (err && !res.headersSent) res.status(500).end();
     });
   } catch (err) {
+    logFailure('download', err);
     activeJobs.delete(jobId);
     await fs.promises.rm(dir, { recursive: true, force: true });
     if (!res.headersSent) res.status(502).json({ error: safeError(err) });
