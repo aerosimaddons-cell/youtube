@@ -104,7 +104,7 @@ app.get('/api/info', async (req, res) => {
   const url = parseYouTubeUrl(String(req.query.url || ''));
   if (!url) return res.status(400).json({ error: 'Enter a valid HTTPS YouTube video URL.' });
   try {
-    const { stdout } = await runYouTubeWithFallback(['--dump-single-json', '--no-playlist', '--skip-download', '--no-warnings', url], 45_000);
+    const { stdout } = await runYouTubeWithFallback(['--dump-single-json', '--no-playlist', '--skip-download', '--no-warnings', '--extractor-args', 'youtube:player-client=mweb,tv,web_safari', url], 45_000);
     const info = JSON.parse(stdout.trim().split('\n').pop());
     if (info.duration && info.duration > MAX_DURATION) return res.status(413).json({ error: 'Videos longer than 2 hours are not supported.' });
     const heights = [...new Set((info.formats || []).filter(f => f.vcodec && f.vcodec !== 'none' && f.height).map(f => Number(f.height)).filter(h => [360,480,720,1080].includes(h)))].sort((a,b) => a-b);
@@ -130,7 +130,7 @@ async function downloadVideo(url, quality, res) {
   try {
     const format = `bv*[height<=${quality}]+ba/b[height<=${quality}]`;
     await runYouTubeWithFallback([
-      '--no-playlist', '--no-warnings', '--restrict-filenames',
+      '--no-playlist', '--no-warnings', '--restrict-filenames', '--extractor-args', 'youtube:player-client=mweb,tv,web_safari',
       '--max-filesize', String(MAX_BYTES),
       '-f', format, '--merge-output-format', 'mp4',
       '-o', output, url
