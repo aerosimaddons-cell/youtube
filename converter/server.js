@@ -15,6 +15,25 @@ const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT || 1));
 const activeJobs = new Set();
 const rate = new Map();
 
+// Optional YouTube cookies are supplied only through Render's encrypted
+// environment variables. Never commit cookies to this repository or log them.
+const COOKIE_PATH = process.env.YOUTUBE_COOKIES_B64
+  ? path.join(os.tmpdir(), 'reelvault-youtube-cookies.txt')
+  : null;
+if (COOKIE_PATH) {
+  const decoded = Buffer.from(process.env.YOUTUBE_COOKIES_B64, 'base64');
+  const cookieText = decoded.toString('utf8');
+  if (!cookieText.startsWith('# Netscape HTTP Cookie File') &&
+      !cookieText.startsWith('# HTTP Cookie File')) {
+    throw new Error('YOUTUBE_COOKIES_B64 must be a base64-encoded Netscape cookies.txt file.');
+  }
+  fs.writeFileSync(COOKIE_PATH, cookieText, { mode: 0o600 });
+  try { fs.chmodSync(COOKIE_PATH, 0o600); } catch {}
+}
+function cookieArgs() {
+  return COOKIE_PATH ? ['--cookies', COOKIE_PATH] : [];
+}
+
 app.use(cors({
   origin(origin, cb) {
     if (!origin || ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
@@ -76,7 +95,7 @@ function runYtDlp(args, timeoutMs = 60_000, maxOutput = 2_000_000) {
 
 async function runYouTubeWithFallback(args, timeoutMs, maxOutput) {
   try {
-    return await runYtDlp(args, timeoutMs, maxOutput);
+    return await runYtDlp(cookieArgs().concat(args), timeoutMs, maxOutput);
   } catch (err) {
     const message = String(err && err.message || '');
     // Retry public videos when YouTube's default player client triggers an anti-bot check.
@@ -86,7 +105,7 @@ async function runYouTubeWithFallback(args, timeoutMs, maxOutput) {
       '--extractor-args', 'youtube:player_client=web_safari',
       url
     ]);
-    return runYtDlp(retryArgs, timeoutMs, maxOutput);
+    return runYtDlp(cookieArgs().concat(retryArgs), timeoutMs, maxOutput);
   }
 }
 
