@@ -74,9 +74,26 @@ function runYtDlp(args, timeoutMs = 60_000, maxOutput = 2_000_000) {
   });
 }
 
+async function runYouTubeWithFallback(args, timeoutMs, maxOutput) {
+  try {
+    return await runYtDlp(args, timeoutMs, maxOutput);
+  } catch (err) {
+    const message = String(err && err.message || '');
+    // Retry public videos when YouTube's default player client triggers an anti-bot check.
+    if (!/confirm you're not a bot|sign in to confirm|HTTP Error 403|403 Forbidden/i.test(message)) throw err;
+    const url = args[args.length - 1];
+    const retryArgs = args.slice(0, -1).concat([
+      '--extractor-args', 'youtube:player_client=web_safari',
+      url
+    ]);
+    return runYtDlp(retryArgs, timeoutMs, maxOutput);
+  }
+}
+
 function safeError(err) {
   const message = String(err && err.message || '');
-  if (/Sign in|login required|private video/i.test(message)) return 'This video requires sign-in or is private and cannot be processed.';
+  if (/private video|video is private/i.test(message)) return 'This video is private. The converter can only process videos that are publicly accessible or unlisted.';
+  if (/sign in to confirm|confirm you're not a bot|login required/i.test(message)) return 'YouTube is asking the converter to sign in or verify it is not a bot. This video may be public, but YouTube is temporarily restricting server access. Try again later or use a publicly accessible video.';
   if (/timed out|SIGKILL/i.test(message)) return 'The request timed out. Try a shorter video or a lower quality.';
   return 'Could not process this video. It may be unavailable or restricted.';
 }
@@ -87,7 +104,7 @@ app.get('/api/info', async (req, res) => {
   const url = parseYouTubeUrl(String(req.query.url || ''));
   if (!url) return res.status(400).json({ error: 'Enter a valid HTTPS YouTube video URL.' });
   try {
-    const { stdout } = await runYtDlp(['--dump-single-json', '--no-playlist', '--skip-download', '--no-warnings', url], 45_000);
+    const { stdout } = await runYouTubeWithFallback(['--dump-single-json', '--no-playlist', '--skip-download', '--no-warnings', url], 45_000);
     const info = JSON.parse(stdout.trim().split('\n').pop());
     if (info.duration && info.duration > MAX_DURATION) return res.status(413).json({ error: 'Videos longer than 2 hours are not supported.' });
     const heights = [...new Set((info.formats || []).filter(f => f.vcodec && f.vcodec !== 'none' && f.height).map(f => Number(f.height)).filter(h => [360,480,720,1080].includes(h)))].sort((a,b) => a-b);
@@ -112,7 +129,7 @@ async function downloadVideo(url, quality, res) {
   const output = path.join(dir, 'video.%(ext)s');
   try {
     const format = `bv*[height<=${quality}]+ba/b[height<=${quality}]`;
-    await runYtDlp([
+    await runYouTubeWithFallback([
       '--no-playlist', '--no-warnings', '--restrict-filenames',
       '--max-filesize', String(MAX_BYTES),
       '-f', format, '--merge-output-format', 'mp4',
